@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARVR - Mundo Virtual</title>
+  <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    body {
+      margin: 0;
+      font-family: Arial, Helvetica, sans-serif;
+      background: #111;
+      color: #fff;
+    }
+
+    .hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 10;
+      background: rgba(0, 0, 0, 0.72);
+      padding: 14px 16px;
+      border-radius: 14px;
+      max-width: 340px;
+      line-height: 1.45;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    .hud h2 {
+      margin: 0 0 8px;
+      font-size: 18px;
+    }
+
+    .hud p {
+      margin: 6px 0;
+      font-size: 14px;
+      color: #ddd;
+    }
+
+    .ok {
+      color: #7CFC98;
+    }
+
+    .warn {
+      color: #ffd166;
+    }
+
+    .small {
+      font-size: 12px;
+      color: #bdbdbd;
+    }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <h2>Mundo Virtual</h2>
+    <p id="status" class="warn">Conectando ao servidor...</p>
+    <p id="count">Avatares ativos: 0</p>
+    <p>Abra <strong>/cv3d</strong> em outro dispositivo ou aba para enviar os rostos detectados.</p>
+    <p class="small">Use mouse/toque para olhar ao redor e WASD para mover a câmera.</p>
+  </div>
+
+  <a-scene>
+    <a-assets>
+      <a-mixin
+        id="avatar-body"
+        geometry="primitive: box; width: 0.8; height: 1.3; depth: 0.35"
+        material="roughness: 0.7; metalness: 0.15">
+      </a-mixin>
+    </a-assets>
+
+    <!-- Ambiente -->
+    <a-sky color="#202030"></a-sky>
+
+    <a-plane
+      position="0 0 -6"
+      rotation="-90 0 0"
+      width="30"
+      height="30"
+      color="#3d3d3d">
+    </a-plane>
+
+    <a-entity light="type: ambient; color: #bbb; intensity: 0.85"></a-entity>
+    <a-entity light="type: directional; intensity: 1" position="1 4 2"></a-entity>
+
+    <!-- Câmera -->
+    <a-entity id="cameraRig" position="0 1.6 2">
+      <a-camera id="mainCamera" wasd-controls look-controls></a-camera>
+    </a-entity>
+
+    <!-- Referências visuais -->
+    <a-box position="0 0.5 -6" depth="0.5" height="1" width="0.5" color="#EF2D5E"></a-box>
+    <a-cylinder position="-4 1 -6" radius="0.25" height="2" color="#FFC65D"></a-cylinder>
+    <a-cylinder position="4 1 -6" radius="0.25" height="2" color="#7BC8A4"></a-cylinder>
+
+    <!-- Container dos avatares -->
+    <a-entity id="avatars-root"></a-entity>
+  </a-scene>
+
+  <script>
+    const socket = io();
+
+    const avatarsRoot = document.getElementById("avatars-root");
+    const statusEl = document.getElementById("status");
+    const countEl = document.getElementById("count");
+    const mainCamera = document.getElementById("mainCamera");
+
+    const avatarMap = new Map();
+
+    function ensureAvatar(obj) {
+      let avatar = document.getElementById(obj.id);
+
+      if (!avatar) {
+        avatar = document.createElement("a-entity");
+        avatar.setAttribute("id", obj.id);
+
+        // Corpo
+        const body = document.createElement("a-entity");
+        body.setAttribute("mixin", "avatar-body");
+        body.setAttribute("material", `color: ${obj.color || "#4CC3D9"}; roughness: 0.7; metalness: 0.15`);
+
+        // Cabeça
+        const head = document.createElement("a-sphere");
+        head.setAttribute("radius", "0.28");
+        head.setAttribute("position", "0 0.95 0");
+        head.setAttribute("color", obj.color || "#4CC3D9");
+
+        // Fundo do nome
+        const labelBg = document.createElement("a-plane");
+        labelBg.setAttribute("width", "1.8");
+        labelBg.setAttribute("height", "0.35");
+        labelBg.setAttribute("color", "#000000");
+        labelBg.setAttribute("opacity", "0.65");
+        labelBg.setAttribute("position", "0 1.55 -0.01");
+
+        // Nome flutuante
+        const label = document.createElement("a-text");
+        label.setAttribute("value", obj.name || obj.id);
+        label.setAttribute("align", "center");
+        label.setAttribute("color", "#FFFFFF");
+        label.setAttribute("width", "6");
+        label.setAttribute("position", "0 1.55 0");
+        label.setAttribute("side", "double");
+        label.setAttribute("shader", "msdf");
+        label.setAttribute("negate", "false");
+
+        avatar.appendChild(body);
+        avatar.appendChild(head);
+        avatar.appendChild(labelBg);
+        avatar.appendChild(label);
+
+        avatarsRoot.appendChild(avatar);
+      }
+
+      return avatar;
+    }
+
+    function makeAvatarLookAtCamera(avatar) {
+      if (!avatar || !mainCamera || !mainCamera.object3D) return;
+
+      const avatarObj = avatar.object3D;
+      const cameraObj = mainCamera.object3D;
+
+      if (!avatarObj || !cameraObj) return;
+
+      const avatarPos = new AFRAME.THREE.Vector3();
+      const cameraPos = new AFRAME.THREE.Vector3();
+
+      avatarObj.getWorldPosition(avatarPos);
+      cameraObj.getWorldPosition(cameraPos);
+
+      avatarObj.lookAt(cameraPos.x, avatarPos.y, cameraPos.z);
+    }
+
+    function updateAvatar(obj) {
+      const avatar = ensureAvatar(obj);
+
+      const x = obj.position?.x ?? 0;
+      const y = obj.position?.y ?? 1.6;
+      const z = obj.position?.z ?? -6;
+      const scale = obj.scale ?? 1;
+      const color = obj.color || "#4CC3D9";
+
+      avatar.setAttribute("position", `${x} ${y} ${z}`);
+      avatar.setAttribute("scale", `${scale} ${scale} ${scale}`);
+
+      const body = avatar.children[0];
+      if (body) {
+        body.setAttribute("material", `color: ${color}; roughness: 0.7; metalness: 0.15`);
+      }
+
+      const head = avatar.querySelector("a-sphere");
+      if (head) {
+        head.setAttribute("color", color);
+      }
+
+      const label = avatar.querySelector("a-text");
+      if (label) {
+        label.setAttribute("value", obj.name || obj.id);
+      }
+
+      makeAvatarLookAtCamera(avatar);
+
+      avatarMap.set(obj.id, avatar);
+    }
+
+    function removeMissingAvatars(validIds) {
+      for (const [id, avatar] of avatarMap.entries()) {
+        if (!validIds.has(id)) {
+          avatar.remove();
+          avatarMap.delete(id);
+        }
+      }
+    }
+
+    function updateScene(sceneState) {
+      const objects = sceneState?.objects || {};
+      const ids = new Set(Object.keys(objects));
+
+      Object.values(objects).forEach(obj => {
+        if (obj.type === "avatar") {
+          updateAvatar(obj);
+        }
+      });
+
+      removeMissingAvatars(ids);
+
+      const total = Array.from(ids).filter(id => id.startsWith("person_")).length;
+      countEl.textContent = `Avatares ativos: ${total}`;
+
+      if (total > 0) {
+        statusEl.textContent = "Cena sincronizada com a visão computacional.";
+        statusEl.className = "ok";
+      } else {
+        statusEl.textContent = "Nenhum avatar ativo no momento.";
+        statusEl.className = "warn";
+      }
+    }
+
+    socket.on("connect", () => {
+      statusEl.textContent = "Conectado ao servidor.";
+      statusEl.className = "ok";
+      socket.emit("join_arvr");
+    });
+
+    socket.on("disconnect", () => {
+      statusEl.textContent = "Conexão com o servidor perdida.";
+      statusEl.className = "warn";
+    });
+
+    socket.on("scene_state", sceneState => {
+      updateScene(sceneState);
+    });
+  </script>
+</body>
+</html>

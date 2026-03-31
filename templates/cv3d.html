@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CV3D - Captura e Detecção</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: Arial, Helvetica, sans-serif;
+      background: #111;
+      color: #f5f5f5;
+    }
+
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 16px;
+    }
+
+    h1 {
+      margin-top: 0;
+      font-size: 28px;
+    }
+
+    p {
+      color: #d0d0d0;
+    }
+
+    .video-wrapper {
+      position: relative;
+      width: 100%;
+      max-width: 960px;
+      margin: 20px auto;
+      border-radius: 16px;
+      overflow: hidden;
+      background: #000;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    video,
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    video {
+      transform: scaleX(-1);
+      transform-origin: center;
+    }
+
+    canvas {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+
+    .controls {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin: 16px 0;
+    }
+
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 12px 18px;
+      font-size: 15px;
+      cursor: pointer;
+      background: #2d89ef;
+      color: white;
+      transition: opacity 0.2s ease;
+    }
+
+    button:hover {
+      opacity: 0.92;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .panel {
+      background: #1c1c1c;
+      border-radius: 14px;
+      padding: 16px;
+      margin-top: 16px;
+    }
+
+    .status {
+      margin-top: 10px;
+      font-size: 15px;
+    }
+
+    .ok {
+      color: #7CFC98;
+    }
+
+    .warn {
+      color: #ffd166;
+    }
+
+    .error {
+      color: #ff7b7b;
+    }
+
+    .small {
+      font-size: 13px;
+      color: #bdbdbd;
+    }
+
+    code {
+      background: #222;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>CV3D - Câmera e Detecção de Rostos</h1>
+    <p>
+      Esta tela captura a câmera, envia frames para o servidor e desenha as detecções.
+      Ao mesmo tempo, o ambiente VR usa essas informações para posicionar avatares.
+    </p>
+
+    <div class="controls">
+      <button id="startBtn">Iniciar câmera</button>
+      <button id="stopBtn" disabled>Parar câmera</button>
+    </div>
+
+    <div class="video-wrapper">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="panel">
+      <div id="status" class="status warn">Aguardando câmera...</div>
+      <div id="count" class="status">Faces detectadas: 0</div>
+      <div id="people" class="status">Nenhuma pessoa detectada.</div>
+      <div class="status small">
+        Dica: abra <code>/arvr</code> em outra aba ou dispositivo para ver os avatares no mundo virtual.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const socket = io();
+
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const ctx = overlay.getContext("2d");
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusEl = document.getElementById("status");
+    const countEl = document.getElementById("count");
+    const peopleEl = document.getElementById("people");
+
+    const captureCanvas = document.createElement("canvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    let stream = null;
+    let sendInterval = null;
+    let lastPeople = [];
+    let lastFrameWidth = 0;
+    let lastFrameHeight = 0;
+    let isStartingCamera = false;
+
+    function setButtonsState(isRunning) {
+      startBtn.disabled = isRunning;
+      stopBtn.disabled = !isRunning;
+    }
+
+    async function startCamera() {
+      if (stream || isStartingCamera) {
+        return;
+      }
+
+      isStartingCamera = true;
+      statusEl.textContent = "Solicitando acesso à câmera...";
+      statusEl.className = "status warn";
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+          },
+          audio: false
+        });
+
+        video.srcObject = stream;
+
+        video.onloadedmetadata = () => {
+          resizeOverlay();
+          setButtonsState(true);
+          statusEl.textContent = "Câmera ativa. Enviando frames para detecção...";
+          statusEl.className = "status ok";
+          startSendingFrames();
+          isStartingCamera = false;
+        };
+      } catch (error) {
+        statusEl.textContent = "Erro ao acessar a câmera: " + error.message;
+        statusEl.className = "status error";
+        stream = null;
+        setButtonsState(false);
+        isStartingCamera = false;
+      }
+    }
+
+    function stopCamera() {
+      if (sendInterval) {
+        clearInterval(sendInterval);
+        sendInterval = null;
+      }
+
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+      }
+
+      video.srcObject = null;
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+      lastPeople = [];
+      lastFrameWidth = 0;
+      lastFrameHeight = 0;
+
+      countEl.textContent = "Faces detectadas: 0";
+      peopleEl.textContent = "Nenhuma pessoa detectada.";
+      statusEl.textContent = "Câmera parada.";
+      statusEl.className = "status warn";
+
+      setButtonsState(false);
+    }
+
+    function resizeOverlay() {
+      const rect = video.getBoundingClientRect();
+      overlay.width = rect.width;
+      overlay.height = rect.height;
+    }
+
+    function startSendingFrames() {
+      if (sendInterval) {
+        clearInterval(sendInterval);
+      }
+
+      sendInterval = setInterval(() => {
+        if (!video.videoWidth || !video.videoHeight || !stream) {
+          return;
+        }
+
+        captureCanvas.width = video.videoWidth;
+        captureCanvas.height = video.videoHeight;
+
+        captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+
+        const imageBase64 = captureCanvas.toDataURL("image/jpeg", 0.6);
+
+        socket.emit("cv_frame", {
+          image: imageBase64
+        });
+      }, 180);
+    }
+
+    function drawPeople(people, frameWidth, frameHeight) {
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+      if (!frameWidth || !frameHeight) {
+        return;
+      }
+
+      const scaleX = overlay.width / frameWidth;
+      const scaleY = overlay.height / frameHeight;
+
+      people.forEach(person => {
+        const x = person.x * scaleX;
+        const y = person.y * scaleY;
+        const w = person.w * scaleX;
+        const h = person.h * scaleY;
+        const color = person.color || "#00ff88";
+
+        // Como o vídeo está espelhado, o desenho também precisa ser espelhado
+        const mirroredX = overlay.width - x - w;
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(mirroredX, y, w, h);
+
+        ctx.fillStyle = color;
+        ctx.font = "bold 18px Arial";
+        ctx.fillText(
+          person.name,
+          mirroredX,
+          y > 20 ? y - 8 : y + 20
+        );
+
+        ctx.fillStyle = hexToRgba(color, 0.14);
+        ctx.fillRect(mirroredX, y, w, h);
+      });
+    }
+
+    function updatePeopleList(people) {
+      if (!people.length) {
+        peopleEl.textContent = "Nenhuma pessoa detectada.";
+        return;
+      }
+
+      const text = people.map(person => {
+        const vrX = Number(person.vr_x ?? 0).toFixed(2);
+        const vrY = Number(person.vr_y ?? 0).toFixed(2);
+        const vrZ = Number(person.vr_z ?? 0).toFixed(2);
+
+        return `${person.name} | x=${person.x}, y=${person.y}, w=${person.w}, h=${person.h} | VR=(${vrX}, ${vrY}, ${vrZ})`;
+      }).join(" | ");
+
+      peopleEl.textContent = text;
+    }
+
+    function hexToRgba(hex, alpha) {
+      const cleanHex = hex.replace("#", "");
+
+      if (cleanHex.length !== 6) {
+        return `rgba(0,255,136,${alpha})`;
+      }
+
+      const r = parseInt(cleanHex.slice(0, 2), 16);
+      const g = parseInt(cleanHex.slice(2, 4), 16);
+      const b = parseInt(cleanHex.slice(4, 6), 16);
+
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    socket.on("connect", () => {
+      if (!stream) {
+        statusEl.textContent = "Conectado ao servidor. Pronto para iniciar a câmera.";
+        statusEl.className = "status ok";
+      }
+    });
+
+    socket.on("disconnect", () => {
+      statusEl.textContent = "Conexão com o servidor perdida.";
+      statusEl.className = "status error";
+    });
+
+    socket.on("cv_result", data => {
+      if (!data.ok) {
+        statusEl.textContent = data.error || "Erro na detecção.";
+        statusEl.className = "status error";
+        return;
+      }
+
+      lastPeople = data.people || [];
+      lastFrameWidth = data.frame_width || 0;
+      lastFrameHeight = data.frame_height || 0;
+
+      countEl.textContent = `Faces detectadas: ${data.count ?? 0}`;
+      updatePeopleList(lastPeople);
+
+      if ((data.count ?? 0) > 0) {
+        statusEl.textContent = "Rostos detectados e enviados para o mundo virtual.";
+        statusEl.className = "status ok";
+      } else {
+        statusEl.textContent = "Nenhum rosto detectado no momento.";
+        statusEl.className = "status warn";
+      }
+
+      drawPeople(lastPeople, lastFrameWidth, lastFrameHeight);
+    });
+
+    window.addEventListener("resize", () => {
+      resizeOverlay();
+      drawPeople(lastPeople, lastFrameWidth, lastFrameHeight);
+    });
+
+    startBtn.addEventListener("click", startCamera);
+    stopBtn.addEventListener("click", stopCamera);
+  </script>
+</body>
+</html>
